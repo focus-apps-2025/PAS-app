@@ -1,0 +1,42 @@
+// In your main.dart file
+import 'package:flutter/material.dart';
+import 'package:flutter_native_splash/flutter_native_splash.dart';
+import 'package:pas/screen/login_screen.dart';
+//import 'package:focus/screen/auth/forgot_password_screen.dart'; // You'll create this next
+import 'package:pas/screen/admin/admin_dashboard.dart'; // Example dashboard
+import 'package:pas/screen/teamleader/tl_dashboard.dart'; // Example dashboard
+import 'package:pas/screen/teammember/teammember.dart'; // Example dashboard
+
+void main() {
+  // Ensure WidgetsBinding is initialized if using platform channels early
+  // WidgetsFlutterBinding.ensureInitialized();
+  // AuthManager.instance.init(); // Initialize AuthManager if it needs async setup
+
+  runApp(const MyApp());
+}
+
+class MyApp extends StatelessWidget {
+  const MyApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'PAS',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        primarySwatch: Colors.blue,
+        visualDensity: VisualDensity.adaptivePlatformDensity,
+      ),
+      initialRoute: '/', // Or '/login' if you want to always start here
+      routes: {
+        '/': (context) => const LoginScreen(), // Or a splash screen that checks login
+        '/login': (context) => const LoginScreen(),
+        //'/forgot_password': (context) => const ForgotPasswordScreen(), // Create this screen soon
+        '/admin_dashboard': (context) => const AdminDashboard(), // Create your dashboards
+        '/team_leader_dashboard': (context) => const TeamLeaderDashboard(),
+        '/team_member_dashboard': (context) => const TeamMemberDashboard(),
+        // '/unauthorized': (context) => const UnauthorizedScreen(), // Optional: for unsupported roles
+      },
+    );
+  }
+}

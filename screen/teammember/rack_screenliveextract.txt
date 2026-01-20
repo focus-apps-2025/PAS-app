@@ -1,0 +1,1524 @@
+import 'package:flutter/material.dart';
+import 'package:pas/services/api_service.dart';
+import 'package:pas/services/auth_manager.dart';
+import 'package:pas/models/user.dart';
+import 'package:flutter/services.dart';
+import 'dart:async';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
+import 'dart:math';
+import 'package:fluttertoast/fluttertoast.dart';
+import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
+import 'package:camera/camera.dart';
+import 'dart:ui' as ui;
+import 'dart:io'; 
+
+// Custom formatter to enforce uppercase text input.
+class UpperCaseTextFormatter extends TextInputFormatter {
+  @override
+  TextEditingValue formatEditUpdate(
+      TextEditingValue oldValue, TextEditingValue newValue) {
+    return TextEditingValue(
+      text: newValue.text.toUpperCase(),
+      selection: newValue.selection,
+    );
+  }
+}
+
+class ParsedProductData {
+  final String? partNo;
+  ParsedProductData({this.partNo});
+}
+
+class RackDetailsScreen extends StatefulWidget {
+  final String siteName;
+  const RackDetailsScreen({super.key, required this.siteName});
+
+  @override
+  State<RackDetailsScreen> createState() => _RackDetailsScreenState();
+}
+
+class _RackDetailsScreenState extends State<RackDetailsScreen> {
+  final _formKey = GlobalKey<FormState>();
+  final ApiService _apiService = ApiService();
+  User? _currentUser;
+  late final TextEditingController _rackNoController,
+      _partNoController,
+      _nextQtyController;
+  String? _selectedLocation;
+  final List<String> _locationOptions = ['LOCAL ITEMS', 'CONSUMER PRODUCTS','KITS','LUBRICANTS','PARTS'];
+  bool _isSaving = false;
+  String? _initialLoadError;
+
+  late final FocusNode _partNoFocusNode;
+  bool _isCheckingPartNo = false;
+  
+
+  @override
+  void initState() {
+    super.initState();
+    _rackNoController = TextEditingController();
+    _partNoController = TextEditingController();
+    _nextQtyController = TextEditingController();
+
+        // ✅ Step 2: Initialize the FocusNode and add a listener
+    _partNoFocusNode = FocusNode();
+    _partNoFocusNode.addListener(_onPartNoFocusChange);
+    _loadCurrentUser();
+    _requestCameraPermission();
+  }
+
+  @override
+  void dispose() {
+
+     // ✅ Step 3: Dispose the FocusNode and remove the listener
+    _partNoFocusNode.removeListener(_onPartNoFocusChange);
+    _partNoFocusNode.dispose();
+
+    _rackNoController.dispose();
+    _partNoController.dispose();
+    _nextQtyController.dispose();
+    super.dispose();
+  }
+    // ✅ Step 4: Create the function that will be called when the user leaves the Part No. field
+  void _onPartNoFocusChange() {
+    // Only trigger if the field loses focus and is not empty
+    if (!_partNoFocusNode.hasFocus && _partNoController.text.isNotEmpty) {
+      _checkPartNo();
+    }
+  }
+// ✅ Step 5: Create the main logic function to call the API
+  Future<void> _checkPartNo() async {
+    setState(() {
+      _isCheckingPartNo = true; // Show loading indicator
+    });
+
+    try {
+      final partNo = _partNoController.text.trim();
+      final existingRack = await _apiService.getRackByPartNo(widget.siteName, partNo);
+
+      if (existingRack != null && mounted) {
+        // If a rack is found, auto-fill the form
+        _rackNoController.text = existingRack['rackNo'] ?? '';
+       // _nextQtyController.text = existingRack['nextQty']?.toString() ?? '';
+        setState(() {
+          _selectedLocation = existingRack['location'];
+        });
+        _showToast('Existing data auto-filled.', Colors.blue);
+      }
+    } catch (e) {
+      // Handle potential errors, but don't bother the user for a 404
+      _showToast('Could not check part number.', Colors.orange);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isCheckingPartNo = false; // Hide loading indicator
+        });
+      }
+    }
+  }
+
+  Future<void> _loadCurrentUser() async {
+    try {
+      _currentUser = await AuthManager().getCurrentUser();
+      if (_currentUser == null) {
+        setState(
+            () => _initialLoadError = 'User not logged in or session expired.');
+      }
+    } catch (e) {
+      setState(() => _initialLoadError = 'Failed to load user data: $e');
+    }
+  }
+
+  Future<void> _requestCameraPermission() async {
+    var status = await Permission.camera.status;
+    if (!status.isGranted) {
+      status = await Permission.camera.request();
+      if (!status.isGranted) {
+        setState(() => _initialLoadError = 'Camera permission denied.');
+      }
+    }
+  }
+
+  // Helper function to show toasts instead of snackbars
+  void _showToast(String message, Color backgroundColor, {bool isLong = false}) {
+    Fluttertoast.showToast(
+      msg: message,
+      toastLength: isLong ? Toast.LENGTH_LONG : Toast.LENGTH_SHORT,
+      gravity: ToastGravity.TOP,
+      timeInSecForIosWeb: isLong ? 3 : 1, // Longer for errors/warnings
+      backgroundColor: backgroundColor,
+      textColor: Colors.white,
+      fontSize: 16.0,
+    );
+  }
+
+  void _submitForm() async {
+    if (_initialLoadError != null) {
+      _showToast(_initialLoadError!, Colors.red, isLong: true);
+      return;
+    }
+    if (_currentUser == null) {
+      _showToast('User data not available.', Colors.red, isLong: true);
+      return;
+    }
+
+    if (_selectedLocation == null) {
+      _showToast('Please select a location.', Colors.orange);
+      return;
+    }
+
+    if (_formKey.currentState!.validate()) {
+      setState(() => _isSaving = true);
+      final rackData = {
+        'rackNo': _rackNoController.text,
+        'partNo': _partNoController.text,
+        'nextQty': int.tryParse(_nextQtyController.text),
+        'siteName': widget.siteName,
+        'scannedBy': _currentUser!.id,
+        'location': _selectedLocation,
+      };
+      try {
+        await _apiService.createRack(rackData);
+        _showToast('Rack details saved successfully!', Colors.green);
+        final currentSiteName = widget.siteName;
+        Navigator.of(context).pushReplacement(
+          MaterialPageRoute(
+            builder: (context) => RackDetailsScreen(siteName: currentSiteName),
+          ),
+        );
+        _clearForm();
+      } catch (e) {
+        // Enhanced error handling for specific backend validation errors
+        String errorMessage = 'Error saving details: $e';
+        
+        // Check if the error is related to invalid partNo
+        if (e.toString().toLowerCase().contains('invalid partno') || 
+            e.toString().toLowerCase().contains('part number not found')) {
+          errorMessage = 'Invalid Part Number. Please check and try again.';
+          // Optionally focus on the part number field
+          FocusScope.of(context).requestFocus(FocusNode());
+          // Clear the invalid part number
+          _partNoController.clear();
+        } else if (e.toString().toLowerCase().contains('partnumber already exists')) {
+          errorMessage = 'Part Number already exists for this Rack.';
+        } else if (e.toString().toLowerCase().contains('not authorized')) {
+          errorMessage = 'Not authorized to create rack for this team.';
+        } else if (e.toString().toLowerCase().contains('team') && 
+                   e.toString().toLowerCase().contains('not found')) {
+          errorMessage = 'Team not found for the selected site.';
+        }
+        
+        _showToast(errorMessage, Colors.red, isLong: true);
+      } finally {
+        if(mounted) {
+          setState(() => _isSaving = false);
+        }
+      }
+    }
+  }
+
+  void _clearForm() {
+    _rackNoController.clear();
+    _partNoController.clear();
+    _nextQtyController.clear();
+    setState(() => _selectedLocation = null);
+  }
+
+  ParsedProductData _parseExtractedData(String scannedValue) {
+    final trimmed = scannedValue.trim();
+    // print('Parsing Scanned Value: $trimmed'); // REMOVED FOR PERFORMANCE
+
+    // Check for number prefix followed by alphanumeric part number
+    final regex = RegExp(r'^\d{6,}([A-Z][A-Z0-9]*)?$');
+    final match = regex.firstMatch(trimmed);
+
+    if (match != null && match.group(1) != null) {
+      final partNo = match.group(1)!;
+      // print('Regex-based Part No: $partNo'); // REMOVED FOR PERFORMANCE
+      return ParsedProductData(partNo: partNo);
+    }
+
+    // Fallback to parsing as URL with iRcode parameter
+    final uri = Uri.tryParse(trimmed);
+    if (uri != null &&
+        uri.hasScheme &&
+        uri.queryParameters.containsKey('iRcode')) {
+      final iRcodeValue = uri.queryParameters['iRcode'];
+      // print('iRcode Value: $iRcodeValue'); // REMOVED FOR PERFORMANCE
+      if (iRcodeValue != null) {
+        final parts = iRcodeValue.split('-');
+        // print('iRcode Parts: $parts'); // REMOVED FOR PERFORMANCE
+        for (var part in parts) {
+          final trimmedPart = part.trim();
+          final match = RegExp(r'[A-Z][A-Z0-9]*').firstMatch(trimmedPart);
+          if (match != null) {
+            final matchedPart = match.group(0)!;
+            // print('Matched Part No from iRcode: $matchedPart'); // REMOVED FOR PERFORMANCE
+            return ParsedProductData(partNo: matchedPart);
+          }
+        }
+      }
+    }
+     // Extract from after last slash if it looks like a part number
+     final regexExtract = RegExp(r'([A-Z][A-Z0-9]*)(?=[\s\-]|$)');
+     final matchExtract = regexExtract.firstMatch(trimmed);
+     if (matchExtract != null) {
+      final extractedPart = matchExtract.group(1);
+      if (extractedPart != null) {
+        return ParsedProductData(partNo: extractedPart);
+        }
+      }
+
+    // Final fallback for standalone part number
+    final partNoMatch = RegExp(r'^[A-Z][A-Z0-9]*$').firstMatch(trimmed);
+    if (partNoMatch != null) {
+      final partNo = partNoMatch.group(0)!;
+      // print('Direct Part No: $partNo'); // REMOVED FOR PERFORMANCE
+      return ParsedProductData(partNo: partNo);
+    }
+
+    // print('No valid part number found.'); // REMOVED FOR PERFORMANCE
+    return ParsedProductData(partNo: null);
+  }
+
+  /* void _processScannedAndApply(String scannedValue) {
+    final parsed = _parseExtractedData(scannedValue);
+    if (parsed.partNo != null) {
+      _partNoController.text = parsed.partNo!;
+      _showToast('Part No. applied: ${parsed.partNo}', Colors.green);
+    } else {
+      _partNoController.clear();
+      _showToast('No valid Part No. found.', Colors.orange);
+    }
+  }*/
+  void _processScannedAndApply(String scannedValue) {
+  final value = scannedValue.trim();
+
+  if (value.isEmpty) {
+    _partNoController.clear();
+    _showToast('No text selected.', Colors.orange);
+    return;
+  }
+
+  _partNoController.text = value;
+  
+  // Auto-check part number if it looks like a part number
+  if (RegExp(r'^[A-Z][A-Z0-9]*$').hasMatch(value)) {
+    _checkPartNo();
+  }
+  
+  _showToast('Text applied: $value', Colors.green);
+}
+
+
+  void _showScannerBottomSheet() {
+    showModalBottomSheet(
+      context: context,
+      isDismissible: true,
+      enableDrag: true,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (context) => _ScannerModal(onScan: _processScannedAndApply),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const primaryColor = Color(0xFF004f98);
+
+    if (_initialLoadError != null) {
+      return Scaffold(
+        backgroundColor: const Color(0xFFF8FAFC),
+        body: Column(
+          children: [
+            // Error State Navbar
+            Container(
+              padding: EdgeInsets.only(
+                top: MediaQuery.of(context).padding.top + 10,
+                left: 16,
+                right: 16,
+                bottom: 20,
+              ),
+              decoration: const BoxDecoration(
+                color: Colors.red,
+                borderRadius: BorderRadius.only(
+                  bottomLeft: Radius.circular(25),
+                  bottomRight: Radius.circular(25),
+                ),
+              ),
+              child: Row(
+                children: [
+                  GestureDetector(
+                    onTap: () => Navigator.pop(context),
+                    child: Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withOpacity(0.2),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: const Icon(
+                        Icons.arrow_back_ios_new,
+                        color: Colors.white,
+                        size: 18,
+                      ),
+                    ),
+                  ),
+                  const Expanded(
+                    child: Center(
+                      child: Text(
+                        'Error',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 20,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 40),
+                ],
+              ),
+            ),
+            Expanded(
+              child: Center(
+                child: Container(
+                  margin: const EdgeInsets.all(32),
+                  padding: const EdgeInsets.all(32),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(20),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.grey.withOpacity(0.1),
+                        offset: const Offset(0, 4),
+                        blurRadius: 12,
+                      ),
+                    ],
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 80,
+                        height: 80,
+                        decoration: BoxDecoration(
+                          color: Colors.red.withOpacity(0.1),
+                          borderRadius: BorderRadius.circular(40),
+                        ),
+                        child: const Icon(
+                          Icons.error_outline_rounded,
+                          color: Colors.red,
+                          size: 40,
+                        ),
+                      ),
+                      const SizedBox(height: 20),
+                      const Text(
+                        'Something went wrong',
+                        style: TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF1E293B),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        _initialLoadError!,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: Colors.grey,
+                          fontSize: 14,
+                        ),
+                      ),
+                      const SizedBox(height: 24),
+                      ElevatedButton(
+                        onPressed: () => Navigator.of(context).pop(),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.red,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 24, vertical: 12),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          elevation: 0,
+                        ),
+                        child: const Text('Go Back'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Scaffold(
+      backgroundColor: const Color(0xFFF8FAFC),
+      body: Column(
+        children: [
+          // Enhanced Navbar
+          Container(
+            padding: EdgeInsets.only(
+              top: MediaQuery.of(context).padding.top + 10,
+              left: 16,
+              right: 16,
+              bottom: 20,
+            ),
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  Color(0xFF004f98),
+                  Color(0xFF0066CC),
+                ],
+              ),
+              borderRadius: BorderRadius.only(
+                bottomLeft: Radius.circular(25),
+                bottomRight: Radius.circular(25),
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: Color(0x26004f98),
+                  offset: Offset(0, 4),
+                  blurRadius: 12,
+                ),
+              ],
+            ),
+            child: Row(
+              children: [
+                GestureDetector(
+                  onTap: () => Navigator.pop(context),
+                  child: Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withOpacity(0.2),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Icon(
+                      Icons.arrow_back_ios_new,
+                      color: Colors.white,
+                      size: 18,
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: Center(
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withOpacity(0.2),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: const Icon(
+                            Icons.inventory,
+                            color: Colors.white,
+                            size: 18,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        const Text(
+                          'Rack Details',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 20,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 40),
+              ],
+            ),
+          ),
+
+          // Content Area
+          Expanded(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(20),
+              child: Form(
+                key: _formKey,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // Site Information Card
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(20),
+                      margin: const EdgeInsets.only(bottom: 20),
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: [
+                            primaryColor.withOpacity(0.1),
+                            primaryColor.withOpacity(0.05),
+                          ],
+                        ),
+                        borderRadius: BorderRadius.circular(16),
+                        border:
+                            Border.all(color: primaryColor.withOpacity(0.2)),
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: primaryColor,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: const Icon(
+                              Icons.location_city,
+                              color: Colors.white,
+                              size: 22,
+                            ),
+                          ),
+                          const SizedBox(width: 16),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  'Site Name:',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: Colors.grey,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  widget.siteName,
+                                  style: const TextStyle(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w700,
+                                    color: primaryColor,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    Container(
+                      width: double.infinity,
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(16),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.grey.withOpacity(0.08),
+                            offset: const Offset(0, 4),
+                            blurRadius: 12,
+                          ),
+                        ],
+                      ),
+                      child: Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(16),
+                          onTap: _showScannerBottomSheet,
+                          child: Padding(
+                            padding: const EdgeInsets.all(20),
+                            child: Row(
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.all(12),
+                                  decoration: BoxDecoration(
+                                    gradient: const LinearGradient(
+                                      colors: [Colors.purple, Colors.deepPurple],
+                                    ),
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: const Icon(
+                                    Icons.qr_code_scanner,
+                                    color: Colors.white,
+                                    size: 24,
+                                  ),
+                                ),
+                                const SizedBox(width: 16),
+                                const Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        'Scan Barcode/QR Code',
+                                        style: TextStyle(
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.w700,
+                                          color: Color(0xFF1E293B),
+                                        ),
+                                      ),
+                                      SizedBox(height: 4),
+                                      Text(
+                                        'Scan to auto-fill part number',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: Colors.grey,
+                                          fontWeight: FontWeight.w500,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.all(8),
+                                  decoration: BoxDecoration(
+                                    color: Colors.grey.withOpacity(0.1),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: const Icon(
+                                    Icons.arrow_forward_ios_rounded,
+                                    color: Colors.grey,
+                                    size: 16,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+
+                    const SizedBox(height: 16),
+
+                    // 2+3) Part-No & Quantity Fields
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(20),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(16),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.grey.withOpacity(0.08),
+                            offset: const Offset(0, 4),
+                            blurRadius: 12,
+                          ),
+                        ],
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          // Part No.
+                          _buildTextField(
+                            controller: _partNoController,
+                            label: 'Part No.',
+                            icon: Icons.precision_manufacturing,
+                            focusNode: _partNoFocusNode,
+                            suffixIcon: _isCheckingPartNo
+                                ? const Padding(
+                                    padding: EdgeInsets.all(12.0),
+                                    child: SizedBox(
+                                        width: 20,
+                                        height: 20,
+                                        child: CircularProgressIndicator(strokeWidth: 2)),
+                                  )
+                                : null,
+                            inputFormatters: [ UpperCaseTextFormatter() ],
+                            validator: (v) =>
+                                (v == null || v.isEmpty) ? 'Please enter a Part No.' : null,
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    const SizedBox(height: 16),
+
+                    // 4+5) Location & Rack-No Fields
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(20),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(16),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.grey.withOpacity(0.08),
+                            offset: const Offset(0, 4),
+                            blurRadius: 12,
+                          ),
+                        ],
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          
+                           _buildTextField(
+                            controller: _nextQtyController,
+                            label: 'Next Quantity',
+                            icon: Icons.numbers,
+                            keyboardType: TextInputType.number,
+                            inputFormatters: [ FilteringTextInputFormatter.digitsOnly ],
+                            validator: (v) {
+                              if (v == null || v.isEmpty) return 'Please enter a quantity.';
+                              final n = int.tryParse(v);
+                              return (n == null || n <= 0) ? 'Enter a valid positive number.' : null;
+                            },
+                          ),
+                          const SizedBox(height: 20),
+
+                          // Location Dropdown
+                          _buildDropdownField(),
+
+                          const SizedBox(height: 20),
+
+                          // Rack No.
+                          _buildTextField(
+                            controller: _rackNoController,
+                            label: 'Location',
+                            icon: Icons.dns,
+                            inputFormatters: [ UpperCaseTextFormatter() ],
+                            validator: (v) =>
+                                (v == null || v.isEmpty) ? 'Please enter a Location' : null,
+                          ),
+                           const SizedBox(height: 20),
+
+                          // Quantity
+                         
+                        ],
+                      ),
+                    ),
+
+                    const SizedBox(height: 24),
+
+                    // Save Button
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton(
+                        onPressed: _isSaving ? null : _submitForm,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: primaryColor,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 16),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          elevation: 0,
+                        ),
+                        child: _isSaving
+                            ? Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  const SizedBox(
+                                    width: 20,
+                                    height: 20,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      valueColor: AlwaysStoppedAnimation(Colors.white),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  const Text('Saving...'),
+                                ],
+                              )
+                            : const Text(
+                                'Save Rack Details',
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                      ),
+                    ),
+       
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDropdownField() {
+    const primaryColor = Color(0xFF004f98);
+
+    return DropdownButtonFormField<String>(
+      value: _selectedLocation,
+      isExpanded: true,
+      decoration: InputDecoration(
+        labelText: 'Product Category',
+        prefixIcon: const Icon(Icons.location_on, color: primaryColor),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: const BorderSide(color: primaryColor),
+        ),
+        filled: true,
+        fillColor: Colors.grey[50],
+      ),
+      items: _locationOptions
+          .map((loc) => DropdownMenuItem(
+                value: loc,
+                child: Text(loc),
+              ))
+          .toList(),
+      onChanged: (v) => setState(() => _selectedLocation = v),
+      validator: (v) =>
+          (v == null || v.isEmpty) ? 'Please select a location.' : null,
+    );
+  }
+
+  Widget _buildTextField({
+    required TextEditingController controller,
+    required String label,
+    required IconData icon,
+    TextInputType? keyboardType,
+    List<TextInputFormatter>? inputFormatters,
+    String? Function(String?)? validator,
+
+    FocusNode? focusNode, 
+    Widget? suffixIcon, 
+  }) {
+    const primaryColor = Color(0xFF004f98);
+
+    return TextFormField(
+      controller: controller,
+      keyboardType: keyboardType,
+      inputFormatters: inputFormatters,
+
+      focusNode: focusNode, //  Add this
+      
+
+      // This provides a hint to the keyboard to show uppercase letters.
+      // The formatter above enforces it.
+      textCapitalization: TextCapitalization.characters,
+      decoration: InputDecoration(
+        labelText: label,
+        prefixIcon: Icon(icon, color: primaryColor),
+        suffixIcon: suffixIcon, //  Add this
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: const BorderSide(color: primaryColor),
+        ),
+        filled: true,
+        fillColor: Colors.grey[50],
+      ),
+      validator: validator,
+    );
+  }
+}
+
+class _ScannerModal extends StatefulWidget {
+  final Function(String) onScan;
+  const _ScannerModal({super.key, required this.onScan});
+
+  @override
+  State<_ScannerModal> createState() => _ScannerModalState();
+}
+
+class _ScannerModalState extends State<_ScannerModal> {
+  CameraController? _cameraController;
+  late TextRecognizer _textRecognizer;
+  bool _isInitialized = false;
+  bool _isProcessing = false;
+  List<String> _extractedTexts = [];
+  String? _selectedText;
+  Timer? _scanTimer;
+  FlashMode _flashMode = FlashMode.off;
+  double _currentZoomLevel = 3.0; // Changed from 1.0 to 3.0 for default zoom
+
+  @override
+  void initState() {
+    super.initState();
+    _textRecognizer = TextRecognizer();
+    _initializeCamera();
+  }
+
+  Future<void> _initializeCamera() async {
+    try {
+      final cameras = await availableCameras();
+      final camera = cameras.firstWhere(
+        (camera) => camera.lensDirection == CameraLensDirection.back,
+        orElse: () => cameras.first,
+      );
+
+      _cameraController = CameraController(
+        camera,
+        ResolutionPreset.high,
+        enableAudio: false,
+      );
+
+      await _cameraController!.initialize();
+      
+      // Start with 3x zoom
+      print('Camera initialized with 3x visual zoom');
+      
+      if (mounted) {
+        setState(() {
+          _isInitialized = true;
+          _flashMode = _cameraController!.value.flashMode;
+        });
+        _startLiveTextRecognition();
+      }
+    } catch (e) {
+      print('Camera initialization error: $e');
+      if (mounted) {
+        setState(() {
+          _isInitialized = false;
+        });
+      }
+    }
+  }
+
+  // Alternative zoom simulation using scaling (visual only)
+  Widget _buildZoomedPreview() {
+    if (!_isInitialized || _cameraController == null) {
+      return const Center(
+        child: CircularProgressIndicator(color: Colors.white),
+      );
+    }
+
+    return Transform.scale(
+      scale: _currentZoomLevel,
+      alignment: Alignment.center,
+      child: Center(
+        child: CameraPreview(_cameraController!),
+      ),
+    );
+  }
+
+  Future<void> _adjustZoom(double increment) async {
+    try {
+      final double newZoom = (_currentZoomLevel + increment).clamp(1.0, 5.0); // Increased max to 5x
+      
+      if (mounted) {
+        setState(() {
+          _currentZoomLevel = newZoom;
+        });
+      }
+    } catch (e) {
+      print('Error adjusting zoom: $e');
+    }
+  }
+
+  Widget _buildZoomIndicator() {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        color: Colors.black.withOpacity(0.7),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: Colors.green, width: 1),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton(
+            icon: const Icon(Icons.zoom_out, color: Colors.white, size: 18),
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(),
+            onPressed: () => _adjustZoom(-0.5),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            '${_currentZoomLevel.toStringAsFixed(1)}x',
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(width: 8),
+          IconButton(
+            icon: const Icon(Icons.zoom_in, color: Colors.white, size: 18),
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(),
+            onPressed: () => _adjustZoom(0.5),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _startLiveTextRecognition() {
+    _scanTimer = Timer.periodic(const Duration(seconds: 2), (timer) {
+      if (!_isProcessing && _isInitialized) {
+        _processCameraImage();
+      }
+    });
+  }
+
+  Future<void> _processCameraImage() async {
+    if (_isProcessing || !_isInitialized || _cameraController == null) return;
+
+    setState(() => _isProcessing = true);
+
+    try {
+      final image = await _cameraController!.takePicture();
+      final inputImage = InputImage.fromFilePath(image.path);
+      
+      final recognizedText = await _textRecognizer.processImage(inputImage);
+      
+      final List<String> newTexts = [];
+      
+      for (final block in recognizedText.blocks) {
+        for (final line in block.lines) {
+          final text = line.text.trim();
+          if (text.isNotEmpty && !_extractedTexts.contains(text)) {
+            newTexts.add(text);
+          }
+        }
+      }
+      
+      if (mounted) {
+        setState(() {
+          _extractedTexts.addAll(newTexts);
+          if (_extractedTexts.length > 10) {
+            _extractedTexts = _extractedTexts.sublist(_extractedTexts.length - 10);
+          }
+        });
+      }
+      
+      await File(image.path).delete();
+    } catch (e) {
+      print('Text recognition error: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _isProcessing = false);
+      }
+    }
+  }
+
+  void _selectText(String text) {
+    setState(() {
+      _selectedText = text;
+    });
+    Future.delayed(const Duration(milliseconds: 500), () {
+      if (mounted) {
+        widget.onScan(text);
+        Navigator.of(context).pop();
+      }
+    });
+  }
+
+  Future<void> _toggleFlash() async {
+    if (_cameraController == null || !_cameraController!.value.isInitialized) {
+      return;
+    }
+
+    try {
+      FlashMode newFlashMode;
+      
+      switch (_flashMode) {
+        case FlashMode.off:
+          newFlashMode = FlashMode.auto;
+          break;
+        case FlashMode.auto:
+          newFlashMode = FlashMode.torch;
+          break;
+        case FlashMode.torch:
+          newFlashMode = FlashMode.off;
+          break;
+        default:
+          newFlashMode = FlashMode.off;
+      }
+      
+      await _cameraController!.setFlashMode(newFlashMode);
+      
+      if (mounted) {
+        setState(() {
+          _flashMode = newFlashMode;
+        });
+      }
+    } catch (e) {
+      print('Error toggling flash: $e');
+    }
+  }
+
+  IconData _getFlashIcon() {
+    switch (_flashMode) {
+      case FlashMode.off:
+        return Icons.flash_off;
+      case FlashMode.auto:
+        return Icons.flash_auto;
+      case FlashMode.torch:
+        return Icons.flash_on;
+      default:
+        return Icons.flash_off;
+    }
+  }
+
+  Color _getFlashColor() {
+    switch (_flashMode) {
+      case FlashMode.off:
+        return Colors.white;
+      case FlashMode.auto:
+        return Colors.amber;
+      case FlashMode.torch:
+        return Colors.yellow;
+      default:
+        return Colors.white;
+    }
+  }
+
+  @override
+  void dispose() {
+    _scanTimer?.cancel();
+    _cameraController?.dispose();
+    _textRecognizer.close();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: MediaQuery.of(context).size.height * 0.8,
+      decoration: const BoxDecoration(
+        color: Colors.black,
+        borderRadius: BorderRadius.only(
+          topLeft: Radius.circular(20),
+          topRight: Radius.circular(20),
+        ),
+      ),
+      child: Column(
+        children: [
+          // Header
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: const BoxDecoration(
+              color: Colors.black,
+              borderRadius: BorderRadius.only(
+                topLeft: Radius.circular(20),
+                topRight: Radius.circular(20),
+              ),
+            ),
+            child: Row(
+              children: [
+                const Text(
+                  'Live Text Scanner',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const Spacer(),
+                // Zoom indicator in header
+                _buildZoomIndicator(),
+                const SizedBox(width: 10),
+                IconButton(
+                  icon: Icon(
+                    _getFlashIcon(),
+                    color: _getFlashColor(),
+                  ),
+                  onPressed: _toggleFlash,
+                  tooltip: 'Toggle Flash',
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close, color: Colors.white),
+                  onPressed: () => Navigator.pop(context),
+                ),
+              ],
+            ),
+          ),
+          
+          // Camera Preview Area - REDUCED HEIGHT
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8), // Reduced vertical padding
+              child: Center(
+                child: Container(
+                  constraints: BoxConstraints(
+                    maxWidth: MediaQuery.of(context).size.width * 0.85,
+                    maxHeight: MediaQuery.of(context).size.height * 0.20, // Reduced from 0.4 to 0.25
+                  ),
+                  child: Stack(
+                    children: [
+                      // Camera Preview Container
+                      Container(
+                        decoration: BoxDecoration(
+                          color: Colors.black,
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(
+                            color: Colors.green.withOpacity(0.4),
+                            width: 1.5,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.green.withOpacity(0.2),
+                              blurRadius: 20,
+                              spreadRadius: 2,
+                              offset: const Offset(0, 4),
+                            ),
+                          ],
+                        ),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(16),
+                          child: _isInitialized
+                              ? AspectRatio(
+                                  aspectRatio: _cameraController!.value.aspectRatio,
+                                  child: _buildZoomedPreview(),
+                                )
+                              : const Center(
+                                  child: CircularProgressIndicator(color: Colors.white),
+                                ),
+                        ),
+                      ),
+                      
+                      // Corner Indicators
+                      _buildCornerIndicator(top: 0, left: 0, topLeft: true),
+                      _buildCornerIndicator(top: 0, right: 0, topRight: true),
+                      _buildCornerIndicator(bottom: 0, left: 0, bottomLeft: true),
+                      _buildCornerIndicator(bottom: 0, right: 0, bottomRight: true),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          
+          // Extracted Text Panel (Optional: Increase height if you want more space for text)
+          Container(
+            height: 200, // Slightly increased from 180 to 200
+            padding: const EdgeInsets.all(12),
+            decoration: const BoxDecoration(
+              color: Colors.black87,
+              borderRadius: BorderRadius.only(
+                bottomLeft: Radius.circular(20),
+                bottomRight: Radius.circular(20),
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Text(
+                      'Extracted Text:',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    if (_isProcessing)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: Colors.green.withOpacity(0.2),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: const Text(
+                          'Scanning...',
+                          style: TextStyle(
+                            color: Colors.green,
+                            fontSize: 10,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Expanded(
+                  child: _extractedTexts.isEmpty
+                      ? Center(
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(
+                                Icons.text_fields,
+                                color: Colors.grey.withOpacity(0.5),
+                                size: 40,
+                              ),
+                              const SizedBox(height: 8),
+                              const Text(
+                                'Text will appear here\nwhen detected',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: Colors.grey,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      : GridView.builder(
+                          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 2,
+                            crossAxisSpacing: 8,
+                            mainAxisSpacing: 8,
+                            childAspectRatio: 3,
+                          ),
+                          itemCount: _extractedTexts.length,
+                          itemBuilder: (context, index) {
+                            final text = _extractedTexts[index];
+                            return GestureDetector(
+                              onTap: () => _selectText(text),
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 300),
+                                padding: const EdgeInsets.all(8),
+                                decoration: BoxDecoration(
+                                  color: _selectedText == text
+                                      ? Colors.green.withOpacity(0.3)
+                                      : Colors.grey.withOpacity(0.1),
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(
+                                    color: _selectedText == text
+                                        ? Colors.green
+                                        : Colors.transparent,
+                                    width: 1.5,
+                                  ),
+                                  boxShadow: _selectedText == text
+                                      ? [
+                                          BoxShadow(
+                                            color: Colors.green.withOpacity(0.3),
+                                            blurRadius: 8,
+                                            offset: const Offset(0, 2),
+                                          ),
+                                        ]
+                                      : [],
+                                ),
+                                child: Center(
+                                  child: Text(
+                                    text,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: _selectedText == text
+                                          ? Colors.white
+                                          : Colors.white.withOpacity(0.8),
+                                      fontSize: 12,
+                                      fontWeight: _selectedText == text
+                                          ? FontWeight.w600
+                                          : FontWeight.normal,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCornerIndicator({
+    double? top,
+    double? bottom,
+    double? left,
+    double? right,
+    bool topLeft = false,
+    bool topRight = false,
+    bool bottomLeft = false,
+    bool bottomRight = false,
+  }) {
+    return Positioned(
+      top: top,
+      bottom: bottom,
+      left: left,
+      right: right,
+      child: Container(
+        width: 30,
+        height: 30,
+        decoration: BoxDecoration(
+          border: Border(
+            top: topLeft || topRight
+                ? const BorderSide(color: Colors.green, width: 2)
+                : BorderSide.none,
+            bottom: bottomLeft || bottomRight
+                ? const BorderSide(color: Colors.green, width: 2)
+                : BorderSide.none,
+            left: topLeft || bottomLeft
+                ? const BorderSide(color: Colors.green, width: 2)
+                : BorderSide.none,
+            right: topRight || bottomRight
+                ? const BorderSide(color: Colors.green, width: 2)
+                : BorderSide.none,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ScannerOverlayPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = Colors.black.withOpacity(0.4)
+      ..style = PaintingStyle.fill;
+
+    final borderPaint = Paint()
+      ..color = Colors.green.withOpacity(0.3)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+
+    // Create a rounded rectangle for the scan area (slightly smaller than container)
+    final scanRect = Rect.fromCenter(
+      center: Offset(size.width / 2, size.height / 2),
+      width: size.width * 0.9,
+      height: size.height * 0.9,
+    );
+
+    // Draw dark overlay outside scan area
+    final backgroundPath = Path()
+      ..addRect(Rect.fromLTWH(0, 0, size.width, size.height));
+    
+    final scanPath = Path()
+      ..addRRect(RRect.fromRectAndRadius(scanRect, const Radius.circular(12)));
+    
+    final overlayPath = Path.combine(
+      PathOperation.difference,
+      backgroundPath,
+      scanPath,
+    );
+    
+    canvas.drawPath(overlayPath, paint);
+    canvas.drawRRect(RRect.fromRectAndRadius(scanRect, const Radius.circular(12)), borderPaint);
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+class _ScanningLinePainter extends CustomPainter {
+  final Rect scanRect;
+  final double animationValue;
+
+  _ScanningLinePainter(this.scanRect, this.animationValue);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final linePaint = Paint()
+      ..shader = const LinearGradient(
+        colors: [Colors.transparent, Colors.red, Colors.transparent],
+      ).createShader(Rect.fromLTWH(scanRect.left, 0, scanRect.width, 2))
+      ..strokeWidth = 2
+      ..style = PaintingStyle.stroke;
+
+    final startY = scanRect.top + animationValue * scanRect.height;
+    canvas.drawLine(
+      Offset(scanRect.left + 20, startY),
+      Offset(scanRect.right - 20, startY),
+      linePaint,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) {
+    return oldDelegate is _ScanningLinePainter &&
+        oldDelegate.animationValue != animationValue;
+  }
+}
